@@ -29,6 +29,41 @@ if not GripRemote then
 	GripRemote.Parent = Remotes
 end
 
+local ParryRemote = Remotes:FindFirstChild("Parry")
+if not ParryRemote then
+	ParryRemote = Instance.new("RemoteEvent")
+	ParryRemote.Name = "Parry"
+	ParryRemote.Parent = Remotes
+end
+
+local function ensureRemote(name)
+	local remote = Remotes:FindFirstChild(name)
+	if not remote then
+		remote = Instance.new("RemoteEvent")
+		remote.Name = name
+		remote.Parent = Remotes
+	end
+	return remote
+end
+local DashRemote = ensureRemote("Dash")
+local DashFX = ensureRemote("DashFX")
+local FeintRemote = ensureRemote("Feint")
+local FeintFX = ensureRemote("FeintFX")
+local StyleEquip = ensureRemote("StyleEquip")
+StyleEquip.OnServerEvent:Connect(function(player, on)
+	player:SetAttribute("FightStyle", on == true and "Maybe" or nil)
+end)
+local function styleTable(model, maybeTbl, defaultTbl)
+	local plr = game:GetService("Players"):GetPlayerFromCharacter(model)
+	if plr and plr:GetAttribute("FightStyle") == "Maybe" then
+		return maybeTbl
+	end
+	return defaultTbl
+end
+
+local PARRY_WINDOW = Config.ParryWindow or 0.25
+local PARRY_STUN = Config.ParryStun or 0.9
+
 -- Knocked / grip tuning (change these in CombatConfig).
 local DOWNED_DURATION = Config.DownedDuration or 20
 local DOWNED_RECOVER_HEALTH = Config.DownedRecoverHealth or 0.25
@@ -182,6 +217,9 @@ end
 
 local function setBlocking(model, blocking)
 	local state = getState(model)
+	if blocking and not state.blocking then
+		state.blockStart = os.clock() -- when the guard went up (for perfect parries)
+	end
 	state.blocking = blocking
 	model:SetAttribute("Blocking", blocking)
 	local humanoid = model:FindFirstChildOfClass("Humanoid")
@@ -406,6 +444,43 @@ local function addCombatTag(model)
 	CombatTag:FireClient(player, workspace:GetServerTimeNow() + Config.CombatTagDuration)
 end
 
+-- Parry: the hit is negated and the attacker is thrown off balance.
+local function doParry(victimModel, attackerModel, state, now)
+	addCombatTag(attackerModel)
+	addCombatTag(victimModel)
+	state.blockHits = 0
+	victimModel:SetAttribute("BlockHits", 0)
+
+	local attackerState = getState(attackerModel)
+	attackerState.punchToken = (attackerState.punchToken or 0) + 1 -- cancels a swing still in flight
+	attackerState.stunToken = (attackerState.stunToken or 0) + 1
+	local token = attackerState.stunToken
+	attackerState.stunUntil = now + PARRY_STUN
+	attackerModel:SetAttribute("Stunned", true)
+	local attackerPlayer = Players:GetPlayerFromCharacter(attackerModel)
+	if attackerPlayer then
+		getRequest(attackerPlayer).comboCount = 0
+		attackerModel:SetAttribute("ComboStep", 0)
+	end
+	local attackerHumanoid = attackerModel:FindFirstChildOfClass("Humanoid")
+	if attackerHumanoid and attackerHumanoid.Health > 0 and not attackerState.knockedDown then
+		attackerHumanoid.WalkSpeed = 0
+	end
+	task.delay(PARRY_STUN, function()
+		if attackerState.stunToken ~= token or not attackerModel.Parent then
+			return
+		end
+		attackerState.stunUntil = 0
+		attackerModel:SetAttribute("Stunned", false)
+		local hum = attackerModel:FindFirstChildOfClass("Humanoid")
+		if hum and hum.Health > 0 and not attackerState.knockedDown and attackerModel:GetAttribute("GuardBroken") ~= true then
+			hum.WalkSpeed = attackerState.blocking and Config.BlockWalkSpeed or Config.NormalWalkSpeed
+		end
+	end)
+
+	ParryRemote:FireAllClients(victimModel, attackerModel)
+end
+
 local function applyDamage(attackerModel, victimModel, baseDamage)
 	local _, victimHumanoid = getAlive(victimModel)
 	if not victimHumanoid then
@@ -424,6 +499,17 @@ local function applyDamage(attackerModel, victimModel, baseDamage)
 		return false
 	end
 	state.lastHitAt = now
+
+	-- Mid-dash: nothing lands.
+	if now < (state.dashUntil or 0) then
+		return false
+	end
+
+	-- Guard raised just before the hit = parry.
+	if state.blocking and (now - (state.blockStart or 0)) <= PARRY_WINDOW then
+		doParry(victimModel, attackerModel, state, now)
+		return false
+	end
 
 	-- Getting hit while gripping someone cancels the grip.
 	if state.gripping then
@@ -799,7 +885,7 @@ GripRemote.OnServerEvent:Connect(function(player)
 	end)
 end)
 
-local function performPunch(attackerModel, hand, damage, heavy)
+local function performPunch(attackerModel, hand, damage, heavy, step)
 	if not getAlive(attackerModel) then
 		return
 	end
@@ -813,9 +899,16 @@ local function performPunch(attackerModel, hand, damage, heavy)
 		return
 	end
 
-	PunchFX:FireAllClients(attackerModel, hand, heavy == true)
+	step = step or (heavy and Config.ComboLength) or 1
+	local attackerState = getState(attackerModel)
+	attackerState.punchToken = (attackerState.punchToken or 0) + 1
+	local punchToken = attackerState.punchToken
+	PunchFX:FireAllClients(attackerModel, hand, heavy == true, step)
 
-	task.delay(Config.PunchWindup, function()
+	task.delay(styleTable(attackerModel, Config.MaybePunchWindups, Config.PunchWindups)[step] or Config.PunchWindup, function()
+		if attackerState.punchToken ~= punchToken then
+			return -- feinted or parried
+		end
 		if not getAlive(attackerModel) then
 			return
 		end
@@ -881,7 +974,7 @@ PunchRemote.OnServerEvent:Connect(function(player, hand)
 	if now < request.comboLockUntil then
 		return
 	end
-	if now - request.lastPunch < Config.PunchCooldown then
+	if now - request.lastPunch < (request.punchCooldown or Config.PunchCooldown) then
 		return
 	end
 	if now - request.lastPunch > Config.ComboResetTime then
@@ -892,6 +985,9 @@ PunchRemote.OnServerEvent:Connect(function(player, hand)
 	hand = (hand == "Left") and "Left" or "Right"
 
 	request.comboCount = request.comboCount + 1
+	local step = request.comboCount
+	local cdTable = styleTable(character, Config.MaybePunchCooldowns, Config.PunchCooldowns)
+	request.punchCooldown = cdTable[math.min(step, #cdTable)]
 	local heavy = false
 	if request.comboCount >= Config.ComboLength then
 		heavy = true
@@ -900,7 +996,69 @@ PunchRemote.OnServerEvent:Connect(function(player, hand)
 	end
 	character:SetAttribute("ComboStep", request.comboCount)
 
-	performPunch(character, hand, heavy and Config.PunchFinisherDamage or Config.PunchDamage, heavy)
+	performPunch(character, hand, heavy and Config.PunchFinisherDamage or Config.PunchDamage, heavy, step)
+end)
+
+--==========================================================================--
+-- Dash / feint
+--==========================================================================--
+
+local function canAct(character, state, now)
+	if character:GetAttribute("KnockedDown") == true or character:GetAttribute("Stunned") == true or now < state.stunUntil then
+		return false
+	end
+	if state.blocking or state.gripping then
+		return false
+	end
+	if character:GetAttribute("RibcageMode") == 2 or character:GetAttribute("RibcageGrabbed") == true then
+		return false
+	end
+	return true
+end
+
+local DASH_DIRS = { Forward = true, Back = true, Left = true, Right = true }
+
+DashRemote.OnServerEvent:Connect(function(player, dirName)
+	if not DASH_DIRS[dirName] then
+		return
+	end
+	local request = getRequest(player)
+	local now = os.clock()
+	if now - (request.lastDash or 0) < Config.DashCooldown * 0.9 then
+		return
+	end
+	local character = getAlive(player.Character)
+	if not character then
+		return
+	end
+	local state = getState(character)
+	if not canAct(character, state, now) then
+		return
+	end
+	request.lastDash = now
+	state.dashUntil = now + Config.DashInvulnerability
+	DashFX:FireAllClients(character, dirName)
+end)
+
+FeintRemote.OnServerEvent:Connect(function(player)
+	local request = getRequest(player)
+	local now = os.clock()
+	if now - (request.lastFeint or 0) < 0.3 then
+		return
+	end
+	local character = getAlive(player.Character)
+	if not character then
+		return
+	end
+	local state = getState(character)
+	local windup = (Config.PunchWindups[math.max(1, request.comboCount > 0 and request.comboCount or Config.ComboLength)] or Config.PunchWindup)
+	if now - request.lastPunch > windup + 0.12 then
+		return -- nothing left to cancel
+	end
+	request.lastFeint = now
+	state.punchToken = (state.punchToken or 0) + 1 -- the pending hit never lands
+	request.lastPunch = now - (request.punchCooldown or Config.PunchCooldown) + 0.25
+	FeintFX:FireAllClients(character)
 end)
 
 BlockRemote.OnServerEvent:Connect(function(player, blocking)
@@ -1340,11 +1498,15 @@ setupNPC = function(npc)
 							end
 							lastAttack = now
 							comboCount = comboCount + 1
+							if comboCount == 1 then
+								nextHand = "Right"
+							end
+							local step = comboCount
 							local heavy = comboCount >= Config.ComboLength
 							if heavy then
 								comboCount = 0
 							end
-							performPunch(npc, nextHand, heavy and Config.NPCFinisherDamage or Config.NPCDamage, heavy)
+							performPunch(npc, nextHand, heavy and Config.NPCFinisherDamage or Config.NPCDamage, heavy, step)
 							nextHand = (nextHand == "Right") and "Left" or "Right"
 						end
 					else

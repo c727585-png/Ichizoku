@@ -24,6 +24,8 @@ local player = Players.LocalPlayer
 
 local trackSets = {}
 local lastLocalPunch = 0
+local lastLocalCooldown = 0
+local lastLocalStep = 1
 local localBlocking = false
 local nextHand = "Right"
 local comboLockUntil = 0
@@ -78,12 +80,12 @@ local function makeSequence(loop, keys)
 		local twist = key.twist or 0
 		local root = newPose("HumanoidRootPart", CFrame.new(), kf)
 		local torso = newPose("Torso", CFrame.new(0, key.rootY or 0, key.rootZ or 0) * CFrame.Angles(math.rad(key.pitch or 0), math.rad(key.torso or 0), math.rad(twist)), root)
-		newPose("Head", CFrame.Angles(math.rad(key.head or 0), 0, math.rad(-twist * 0.35)), torso)
+		newPose("Head", CFrame.Angles(math.rad(key.head or 0), 0, math.rad(key.headYaw or (-twist * 0.35))), torso)
 		newPose("Right Arm", pose(key.rx, key.rz), torso)
 		newPose("Left Arm", pose(key.lx, key.lz), torso)
 		if hasLegs then
 			-- counter-turn the legs so the feet stay planted while the body twists
-			local plant = math.rad(-twist * 0.85)
+			local plant = math.rad(key.plant or (-twist * 0.85))
 			newPose("Right Leg", CFrame.Angles(math.rad(key.rlx or 0), plant, math.rad(key.rlz or 0)), torso)
 			newPose("Left Leg", CFrame.Angles(math.rad(key.llx or 0), plant, math.rad(key.llz or 0)), torso)
 		end
@@ -115,6 +117,8 @@ local function mirror(keys)
 			m[name] = v
 		end
 		m.twist = -(k.twist or 0)
+		if k.plant then m.plant = -k.plant end
+		if k.headYaw then m.headYaw = -k.headYaw end
 		m.torso = -(k.torso or 0)
 		m.rx, m.rz = k.lx, -(k.lz or 0)
 		m.lx, m.lz = k.rx, -(k.rz or 0)
@@ -125,31 +129,105 @@ local function mirror(keys)
 	return out
 end
 
--- Light punch: small load, snap the hip/shoulder through, lunge, recoil.
-local rightPunchKeys = {
-	{ time = 0.00, twist = 0,   pitch = 3,   rootY = 0,     rootZ = 0,     rx = 112, rz = 46, lx = 112, lz = -46, head = 2,  rlz = 0,   llz = 0,   rlx = 0,  llx = 0 },
-	{ time = 0.06, twist = -14, pitch = -2,  rootY = 0.12,  rootZ = -0.05, rx = 122, rz = 24, lx = 118, lz = -52, head = 0,  rlz = 4,   llz = -4,  rlx = -5, llx = -5, dir = "In" },
-	{ time = 0.13, twist = 32,  pitch = 10,  rootY = -0.38, rootZ = -0.10, rx = 94,  rz = 74, lx = 122, lz = -40, head = 5,  rlz = -14, llz = -12, rlx = -6, llx = -6, dir = "Out" },
-	{ time = 0.19, twist = 35,  pitch = 11,  rootY = -0.42, rootZ = -0.10, rx = 93,  rz = 77, lx = 122, lz = -40, head = 6,  rlz = -15, llz = -13, rlx = -6, llx = -6 },
-	{ time = 0.32, twist = 8,   pitch = 5,   rootY = -0.10, rootZ = -0.03, rx = 108, rz = 52, lx = 114, lz = -46, head = 2,  rlz = -4,  llz = -3,  rlx = -3, llx = -3, dir = "Out" },
-	{ time = 0.46, twist = 0,   pitch = 3,   rootY = 0,     rootZ = 0,     rx = 112, rz = 46, lx = 112, lz = -46, head = 2,  rlz = 0,   llz = 0,   rlx = 0,  llx = 0 },
+-- Video-style combat clips (right-hand forms; left-hand forms are mirrors).
+-- Every clip starts and ends on the same upright guard so attacks chain.
+local READY_POSE = { twist = 0, pitch = 16, torso = 0, rootY = 0, rootZ = -0.4, rx = 30, rz = 48, lx = 30, lz = -48, head = 6, rlz = 14, llz = -14, rlx = 0, llx = 0 }
+local MAYBE_READY = { twist = -10, pitch = 20, torso = 0, rootY = 0, rootZ = -0.5, rx = 70, rz = 25, lx = 85, lz = -15, head = 8, rlz = 16, llz = -20, rlx = 0, llx = 0 }
+
+local function readyKey(time, extra)
+	local key = {}
+	for name, value in pairs(READY_POSE) do
+		key[name] = value
+	end
+	for name, value in pairs(extra or {}) do
+		key[name] = value
+	end
+	key.time = time
+	return key
+end
+
+-- "Maybe" fighting style (press 1 to toggle).
+local function maybeReady(time, extra)
+	local key = {}
+	for name, value in pairs(MAYBE_READY) do key[name] = value end
+	for name, value in pairs(extra or {}) do key[name] = value end
+	key.time = time
+	return key
+end
+-- Copied frame by frame from the last 4s of the screen recording: low wide
+-- crouch with forearms crossed, arm snaps up beside the face, body winds round,
+-- then the arm whips out in a wide high sweep with a hard torso twist, recoils
+-- into the crossed crouch. Same arm every swing, ~0.6s per swing.
+local maybeKeys = {
+	maybeReady(0.00),
+	{ time = 0.07, twist = -24, pitch = 22, torso = 6, rootY = 0.04, rootZ = -0.5, rx = 115, rz = 55, lx = 70, lz = -30, head = 8, rlz = 18, llz = -22, rlx = 0, llx = 0 },
+	{ time = 0.13, twist = -40, pitch = 24, torso = 8, rootY = 0.12, rootZ = -0.55, rx = 90, rz = 20, lx = 95, lz = -10, head = 8, rlz = 20, llz = -24, rlx = 0, llx = 0 },
+	{ time = 0.20, twist = 45, pitch = 22, torso = -12, rootY = -0.4, rootZ = -0.5, rx = 40, rz = 95, lx = 60, lz = -20, head = 6, rlz = 22, llz = -26, rlx = 0, llx = 0, dir = "Out" },
+	{ time = 0.27, twist = 25, pitch = 22, torso = -6, rootY = -0.25, rootZ = -0.5, rx = 60, rz = 60, lx = 80, lz = -20, head = 8, rlz = 18, llz = -22, rlx = 0, llx = 0 },
+	maybeReady(0.42, { dir = "Out" }),
 }
 
--- Heavy punch (combo finisher): deep wind-up, full body turn, big lunge, follow-through.
-local heavyRightKeys = {
-	{ time = 0.00, twist = 0,   pitch = 3,   rootY = 0,     rootZ = 0,     rx = 112, rz = 46,  lx = 112, lz = -46, head = 2,  rlz = 0,   llz = 0,   rlx = 0,  llx = 0 },
-	{ time = 0.07, twist = -30, pitch = -6,  rootY = 0.25,  rootZ = -0.12, rx = -35, rz = -12, lx = 98,  lz = -62, head = -2, rlz = 8,   llz = -16, rlx = -8, llx = -8 },
-	{ time = 0.12, twist = -36, pitch = -8,  rootY = 0.30,  rootZ = -0.16, rx = -40, rz = -16, lx = 96,  lz = -64, head = -3, rlz = 10,  llz = -18, rlx = -8, llx = -8, dir = "In" },
-	{ time = 0.17, twist = 46,  pitch = 17,  rootY = -0.65, rootZ = -0.14, rx = 98,  rz = 82,  lx = 126, lz = -30, head = 6,  rlz = -24, llz = -22, rlx = -8, llx = -8, dir = "Out" },
-	{ time = 0.28, twist = 54,  pitch = 19,  rootY = -0.70, rootZ = -0.14, rx = 116, rz = 70,  lx = 126, lz = -30, head = 7,  rlz = -26, llz = -24, rlx = -8, llx = -8 },
-	{ time = 0.48, twist = 10,  pitch = 6,   rootY = -0.18, rootZ = -0.04, rx = 108, rz = 52,  lx = 114, lz = -46, head = 2,  rlz = -6,  llz = -5,  rlx = -3, llx = -3, dir = "Out" },
-	{ time = 0.66, twist = 0,   pitch = 3,   rootY = 0,     rootZ = 0,     rx = 112, rz = 46,  lx = 112, lz = -46, head = 2,  rlz = 0,   llz = 0,   rlx = 0,  llx = 0 },
+
+-- Default style: hunched guard, low coil, lunging straight punch, alternating hands.
+local punchKeys = {
+	readyKey(0.00),
+	{ time = 0.14, twist = -26, pitch = 22, torso = 3, rootY = 0.10, rootZ = -0.6, rx = 10, rz = -20, lx = 40, lz = -70, head = 8, rlz = 22, llz = -22, rlx = 0, llx = 0 },
+	{ time = 0.26, twist = -32, pitch = 24, torso = 4, rootY = 0.14, rootZ = -0.65, rx = 4, rz = -34, lx = 44, lz = -76, head = 8, rlz = 24, llz = -24, rlx = 0, llx = 0 },
+	{ time = 0.32, twist = 36, pitch = 26, torso = -4, rootY = -0.55, rootZ = -0.5, rx = 8, rz = 92, lx = 22, lz = -30, head = 6, rlz = 20, llz = -26, rlx = 0, llx = 0, dir = "Out" },
+	{ time = 0.40, twist = 30, pitch = 24, torso = -3, rootY = -0.45, rootZ = -0.5, rx = 10, rz = 84, lx = 24, lz = -34, head = 6, rlz = 20, llz = -24, rlx = 0, llx = 0 },
+	readyKey(0.62, { dir = "Out" }),
 }
 
-local rightPunchAnim = makeSequence(false, rightPunchKeys)
-local leftPunchAnim = makeSequence(false, mirror(rightPunchKeys))
-local heavyRightAnim = makeSequence(false, heavyRightKeys)
-local heavyLeftAnim = makeSequence(false, mirror(heavyRightKeys))
+local stepAnims = {}
+local maybeStepAnims = {}
+for step = 1, 4 do
+	stepAnims[step] = { Right = makeSequence(false, punchKeys), Left = makeSequence(false, mirror(punchKeys)) }
+	maybeStepAnims[step] = { Right = makeSequence(false, maybeKeys), Left = makeSequence(false, maybeKeys) }
+end
+
+-- Perfect parry (defender): the guard snaps open and sweeps the attack aside.
+local parryKeys = {
+	{ time = 0.00, pitch = 8, twist = 0,   rx = 121, rz = 53, lx = 121, lz = -53, head = 4 },
+	{ time = 0.06, pitch = 2, twist = -18, torso = 4, rx = -30, rz = 105, lx = 70, lz = -48, head = 0 },
+	{ time = 0.16, pitch = 3, twist = -22, torso = 5, rx = -38, rz = 110, lx = 62, lz = -44, head = 0 },
+	{ time = 0.34, pitch = 6, twist = -6,  torso = 1, rx = 80, rz = 50, lx = 100, lz = -50, head = 2 },
+	{ time = 0.46, pitch = 3, twist = 0, rx = 24, rz = 30, lx = 24, lz = -30, head = 1 },
+}
+local parryAnim = makeSequence(false, parryKeys)
+
+-- Dash: a short burst in the pressed direction.
+local dashForwardKeys = {
+	readyKey(0.00),
+	{ time = 0.07, twist = 0, pitch = 22, torso = 0, rootY = -0.55, rootZ = -0.30, rx = -30, rz = -30, lx = -30, lz = 30, head = 4, rlz = 38, llz = -22, rlx = 0, llx = 0 },
+	{ time = 0.24, twist = 0, pitch = 16, torso = 0, rootY = -0.35, rootZ = -0.22, rx = -10, rz = -10, lx = -10, lz = 10, head = 3, rlz = -22, llz = 36, rlx = 0, llx = 0 },
+	readyKey(0.36, { dir = "Out" }),
+}
+local dashBackKeys = {
+	readyKey(0.00),
+	{ time = 0.07, twist = 0, pitch = -12, torso = 0, rootY = 0.45, rootZ = -0.28, rx = 50, rz = 40, lx = 50, lz = -40, head = -3, rlz = -26, llz = 26, rlx = 0, llx = 0 },
+	{ time = 0.24, twist = 0, pitch = -6,  torso = 0, rootY = 0.30, rootZ = -0.20, rx = 36, rz = 34, lx = 36, lz = -34, head = -1, rlz = 14, llz = -14, rlx = 0, llx = 0 },
+	readyKey(0.36, { dir = "Out" }),
+}
+local dashRightKeys = {
+	readyKey(0.00),
+	{ time = 0.07, twist = 0, pitch = 4, torso = 18, rootY = 0, rootZ = -0.30, rx = -20, rz = 26, lx = -20, lz = -26, head = 0, rlz = 6, llz = -6, rlx = -34, llx = 12 },
+	{ time = 0.24, twist = 0, pitch = 3, torso = 10, rootY = 0, rootZ = -0.20, rx = 0, rz = 28, lx = 0, lz = -28, head = 0, rlz = 3, llz = -3, rlx = -14, llx = 6 },
+	readyKey(0.36, { dir = "Out" }),
+}
+local dashAnims = {
+	Forward = makeSequence(false, dashForwardKeys),
+	Back = makeSequence(false, dashBackKeys),
+	Right = makeSequence(false, dashRightKeys),
+	Left = makeSequence(false, mirror(dashRightKeys)),
+}
+
+-- Feint: wind-up flick that is pulled straight back to guard.
+local feintAnim = makeSequence(false, {
+	readyKey(0.00),
+	{ time = 0.05, twist = -20, pitch = 4, torso = 2, rootY = 0.08, rootZ = -0.18, rx = -4, rz = -34, lx = 46, lz = -66, head = 1, rlz = -6, llz = -10, rlx = 0, llx = 0 },
+	{ time = 0.10, twist = -6,  pitch = 3, torso = 0, rootY = 0.02, rootZ = -0.14, rx = 18, rz = 10, lx = 30, lz = -40, head = 1, rlz = 0, llz = -4, rlx = 0, llx = 0 },
+	readyKey(0.20, { dir = "Out" }),
+})
 
 -- Hit reactions: two short flinches so every landed punch visibly snaps the
 -- victim instead of them standing still.
@@ -253,14 +331,25 @@ local function getTrackSet(character)
 		animator = Instance.new("Animator")
 		animator.Parent = humanoid
 	end
-	local right = animator:LoadAnimation(rightPunchAnim)
-	right.Priority = Enum.AnimationPriority.Action
-	local left = animator:LoadAnimation(leftPunchAnim)
-	left.Priority = Enum.AnimationPriority.Action
-	local heavyRight = animator:LoadAnimation(heavyRightAnim)
-	heavyRight.Priority = Enum.AnimationPriority.Action
-	local heavyLeft = animator:LoadAnimation(heavyLeftAnim)
-	heavyLeft.Priority = Enum.AnimationPriority.Action
+	local function load(anim, priority)
+		local t = animator:LoadAnimation(anim)
+		t.Priority = priority or Enum.AnimationPriority.Action
+		return t
+	end
+	-- Four-step M1 combo: each step has its own clip for each hand.
+	local swing = {}
+	for step = 1, 4 do
+		swing[step] = { Right = load(stepAnims[step].Right), Left = load(stepAnims[step].Left) }
+	end
+	for step = 1, 4 do
+		swing[step + 4] = { Right = load(maybeStepAnims[step].Right), Left = load(maybeStepAnims[step].Left) }
+	end
+	local parry = load(parryAnim, Enum.AnimationPriority.Action2)
+	local dash = {}
+	for name, anim in pairs(dashAnims) do
+		dash[name] = load(anim, Enum.AnimationPriority.Action2)
+	end
+	local feint = load(feintAnim, Enum.AnimationPriority.Action2)
 	local guard = animator:LoadAnimation(guardAnim)
 	guard.Priority = Enum.AnimationPriority.Action
 	local hitReact1 = animator:LoadAnimation(hitReact1Anim)
@@ -277,10 +366,10 @@ local function getTrackSet(character)
 	gripper.Priority = Enum.AnimationPriority.Action4
 
 	set = {
-		right = right,
-		left = left,
-		heavyRight = heavyRight,
-		heavyLeft = heavyLeft,
+		swing = swing,
+		parry = parry,
+		dash = dash,
+		feint = feint,
 		guard = guard,
 		hitReact1 = hitReact1,
 		hitReact2 = hitReact2,
@@ -294,16 +383,27 @@ local function getTrackSet(character)
 end
 
 local function stopAttacks(set)
-	set.right:Stop(0.05)
-	set.left:Stop(0.05)
-	set.heavyRight:Stop(0.05)
-	set.heavyLeft:Stop(0.05)
+	if set.swing then
+		for _, byHand in pairs(set.swing) do
+			for _, swingTrack in pairs(byHand) do
+				swingTrack:Stop(0.05)
+			end
+		end
+	end
 	set.hitReact1:Stop(0.05)
 	set.hitReact2:Stop(0.05)
 	set.guardBreak:Stop(0.05)
 end
 
-local function playPunch(character, hand, heavy)
+local lastStepPlayed = setmetatable({}, { __mode = "k" })
+
+local Players = game:GetService("Players")
+local function styleOf(character)
+	local plr = Players:GetPlayerFromCharacter(character)
+	return plr and plr:GetAttribute("FightStyle") or nil
+end
+
+local function playPunch(character, hand, heavy, step)
 	local set = getTrackSet(character)
 	if not set then
 		return
@@ -311,14 +411,22 @@ local function playPunch(character, hand, heavy)
 	if set.guard.IsPlaying then
 		set.guard:Stop(0.05)
 	end
-	local track
-	if heavy then
-		track = (hand == "Left") and set.heavyLeft or set.heavyRight
-	else
-		track = (hand == "Left") and set.left or set.right
+	step = math.clamp(step or (heavy and 4 or 1), 1, 4)
+	lastStepPlayed[character] = step
+	local handName = (hand == "Left") and "Left" or "Right"
+	local styleOffset = (styleOf(character) == "Maybe") and 4 or 0
+	local track = set.swing[step + styleOffset][handName]
+	-- Crossfade: the previous attack eases out while this one flows in, so the
+	-- combo reads as one continuous chain.
+	for _, byHand in pairs(set.swing) do
+		for _, other in pairs(byHand) do
+			if other ~= track and other.IsPlaying then
+				other:Stop(0.16)
+			end
+		end
 	end
 	track:Stop(0.02)
-	track:Play(0.03, 1, 1)
+	track:Play(0.12, 1, 1)
 end
 
 local function updateGuard(character, blocking)
@@ -610,7 +718,7 @@ task.spawn(function()
 	end
 end)
 
-PunchFX.OnClientEvent:Connect(function(character, hand, heavy)
+PunchFX.OnClientEvent:Connect(function(character, hand, heavy, step)
 	if not character or not character.Parent then
 		return
 	end
@@ -618,7 +726,92 @@ PunchFX.OnClientEvent:Connect(function(character, hand, heavy)
 		return
 	end
 	setupCharacter(character)
-	playPunch(character, hand, heavy == true)
+	playPunch(character, hand, heavy == true, step)
+end)
+
+local function playDash(character, dirName)
+	local set = getTrackSet(character)
+	if not set then
+		return
+	end
+	local track = set.dash[dirName] or set.dash.Forward
+	track:Stop(0.02)
+	track:Play(0.04, 1, 1)
+end
+
+local function playFeint(character)
+	local set = getTrackSet(character)
+	if not set then
+		return
+	end
+	stopAttacks(set)
+	set.feint:Stop(0.02)
+	set.feint:Play(0.03, 1, 1)
+end
+
+-- Small spark pop used by hits and parries.
+local function sparkPop(position, color, count, speed)
+	local part = Instance.new("Part")
+	part.Anchored, part.CanCollide, part.CanTouch, part.CanQuery = true, false, false, false
+	part.Transparency = 1
+	part.Size = Vector3.new(0.2, 0.2, 0.2)
+	part.Position = position
+	part.Parent = workspace
+	local e = Instance.new("ParticleEmitter")
+	e.Rate = 0
+	e.Lifetime = NumberRange.new(0.15, 0.3)
+	e.Speed = NumberRange.new(speed * 0.6, speed)
+	e.SpreadAngle = Vector2.new(180, 180)
+	e.Drag = 5
+	e.LightEmission = 1
+	e.Color = ColorSequence.new(color)
+	e.Size = NumberSequence.new({ NumberSequenceKeypoint.new(0, 0.4), NumberSequenceKeypoint.new(1, 0) })
+	e.Transparency = NumberSequence.new({ NumberSequenceKeypoint.new(0, 0), NumberSequenceKeypoint.new(1, 1) })
+	e.Parent = part
+	e:Emit(count)
+	Debris:AddItem(part, 1)
+end
+
+task.spawn(function()
+	local ParryRemote = Remotes:WaitForChild("Parry", 30)
+	if not ParryRemote then
+		return
+	end
+	-- (defender, attacker): the defender deflects, the attacker is thrown off balance.
+	ParryRemote.OnClientEvent:Connect(function(character, attacker)
+		if not character or not character.Parent then
+			return
+		end
+		local set = getTrackSet(character)
+		if set then
+			set.guard:Stop(0.03)
+			set.parry:Stop(0.02)
+			set.parry:Play(0.03, 1, 1)
+		end
+		if attacker and attacker.Parent then
+			playGuardBreak(attacker)
+		end
+		local torso = character:FindFirstChild("Torso") or character:FindFirstChild("HumanoidRootPart")
+		if torso then
+			sparkPop(torso.Position + torso.CFrame.LookVector * 1.2, Color3.fromRGB(190, 225, 255), 22, 40)
+		end
+	end)
+	local DashFX = Remotes:WaitForChild("DashFX", 30)
+	if DashFX then
+		DashFX.OnClientEvent:Connect(function(character, dirName)
+			if character and character.Parent and character ~= player.Character then
+				playDash(character, dirName)
+			end
+		end)
+	end
+	local FeintFX = Remotes:WaitForChild("FeintFX", 30)
+	if FeintFX then
+		FeintFX.OnClientEvent:Connect(function(character)
+			if character and character.Parent and character ~= player.Character then
+				playFeint(character)
+			end
+		end)
+	end
 end)
 
 -- Normal guard break: brief red fracture cracks bursting out of the body.
@@ -724,11 +917,21 @@ local function spawnPurpleBurst(character)
 	Debris:AddItem(anchorPart, 1.0)
 end
 
+local function spawnImpactBurst(character, step)
+	local root = character:FindFirstChild("Torso") or character:FindFirstChild("UpperTorso") or character:FindFirstChild("HumanoidRootPart")
+	if not root then
+		return
+	end
+	local big = (step == 4) and 1.6 or 1
+	sparkPop(root.Position, Color3.fromRGB(235, 245, 255), math.floor(14 * big), 26 * big)
+end
+
 HitReact.OnClientEvent:Connect(function(character, attacker, variant)
 	if not character or not character.Parent then
 		return
 	end
 	playHitReact(character, variant)
+	spawnImpactBurst(character, attacker and lastStepPlayed[attacker])
 end)
 
 BlockBreak.OnClientEvent:Connect(function(character, guardType)
@@ -776,7 +979,7 @@ local function tryPunch()
 	if now < comboLockUntil then
 		return
 	end
-	if now - lastLocalPunch < Config.PunchCooldown then
+	if now - lastLocalPunch < lastLocalCooldown then
 		return
 	end
 	-- The server owns the combo counter, so a rejected punch can never leave
@@ -787,6 +990,12 @@ local function tryPunch()
 	end
 	local heavy = step + 1 >= Config.ComboLength
 	lastLocalPunch = now
+	lastLocalStep = step + 1
+	local cds = (Players.LocalPlayer:GetAttribute("FightStyle") == "Maybe") and Config.MaybePunchCooldowns or Config.PunchCooldowns
+	lastLocalCooldown = cds[math.min(step + 1, #cds)] or Config.PunchCooldown
+	if step == 0 then
+		nextHand = "Right"
+	end
 
 	local hand = nextHand
 	nextHand = (hand == "Right") and "Left" or "Right"
@@ -796,7 +1005,7 @@ local function tryPunch()
 	end
 
 	PunchRemote:FireServer(hand)
-	playPunch(character, hand, heavy)
+	playPunch(character, hand, heavy, step + 1)
 end
 
 local function setBlockInput(blocking)
@@ -851,12 +1060,139 @@ local function tryGrip()
 	GripRemote:FireServer()
 end
 
+-- Dash (Q) and feint (X).
+local DashRemote = Remotes:WaitForChild("Dash", 10)
+local FeintRemote = Remotes:WaitForChild("Feint", 10)
+local lastDash = 0
+
+local function localCharacterReady()
+	local character = player.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	local hrp = character and character:FindFirstChild("HumanoidRootPart")
+	if not humanoid or humanoid.Health <= 0 or not hrp then
+		return nil
+	end
+	if character:GetAttribute("Blocking") == true
+		or character:GetAttribute("KnockedDown") == true
+		or character:GetAttribute("Stunned") == true
+		or character:GetAttribute("Downed") == true
+		or character:GetAttribute("Gripping") == true
+		or character:GetAttribute("RibcageMode") == 2
+		or character:GetAttribute("RibcageGrabbed") == true then
+		return nil
+	end
+	return character, humanoid, hrp
+end
+
+local function tryDash()
+	local character, humanoid, hrp = localCharacterReady()
+	if not character then
+		return
+	end
+	local now = os.clock()
+	if now - lastDash < Config.DashCooldown then
+		return
+	end
+	lastDash = now
+	local move = humanoid.MoveDirection
+	local dirName, worldDir = "Back", -hrp.CFrame.LookVector
+	if move.Magnitude > 0.1 then
+		local look, right = hrp.CFrame.LookVector, hrp.CFrame.RightVector
+		local f, r = move:Dot(Vector3.new(look.X, 0, look.Z).Unit), move:Dot(Vector3.new(right.X, 0, right.Z).Unit)
+		worldDir = move.Unit
+		if math.abs(f) >= math.abs(r) then
+			dirName = (f >= 0) and "Forward" or "Back"
+		else
+			dirName = (r >= 0) and "Right" or "Left"
+		end
+	end
+	worldDir = Vector3.new(worldDir.X, 0, worldDir.Z).Unit
+	if DashRemote then
+		DashRemote:FireServer(dirName)
+	end
+	playDash(character, dirName)
+	local started = os.clock()
+	local conn
+	conn = game:GetService("RunService").Heartbeat:Connect(function()
+		local elapsed = os.clock() - started
+		if elapsed >= Config.DashDuration or not hrp.Parent then
+			conn:Disconnect()
+			return
+		end
+		local fade = 1 - (elapsed / Config.DashDuration) * 0.5
+		local vel = hrp.AssemblyLinearVelocity
+		hrp.AssemblyLinearVelocity = Vector3.new(worldDir.X * Config.DashSpeed * fade, vel.Y, worldDir.Z * Config.DashSpeed * fade)
+	end)
+end
+
+local function tryFeint()
+	local character = localCharacterReady()
+	if not character then
+		return
+	end
+	-- only while a swing is still winding up
+	local now = os.clock()
+	local wus = (Players.LocalPlayer:GetAttribute("FightStyle") == "Maybe") and Config.MaybePunchWindups or Config.PunchWindups
+	local windup = (wus[math.max(1, lastLocalStep)] or Config.PunchWindup) + 0.04
+	if now - lastLocalPunch > windup then
+		return
+	end
+	lastLocalPunch = now - 0.25
+	lastLocalCooldown = 0.25
+	if FeintRemote then
+		FeintRemote:FireServer()
+	end
+	playFeint(character)
+end
+
+local StyleEquip = game:GetService("ReplicatedStorage"):WaitForChild("CombatRemotes"):WaitForChild("StyleEquip")
+local function toggleMaybeStyle()
+	local on = Players.LocalPlayer:GetAttribute("FightStyle") ~= "Maybe"
+	StyleEquip:FireServer(on)
+	local gui = Players.LocalPlayer.PlayerGui:FindFirstChild("StyleToast")
+	if not gui then
+		gui = Instance.new("ScreenGui")
+		gui.Name = "StyleToast"
+		gui.ResetOnSpawn = false
+		gui.Parent = Players.LocalPlayer.PlayerGui
+		local label = Instance.new("TextLabel")
+		label.Name = "L"
+		label.AnchorPoint = Vector2.new(0.5, 1)
+		label.Position = UDim2.new(0.5, 0, 1, -70)
+		label.Size = UDim2.fromOffset(180, 28)
+		label.BackgroundColor3 = Color3.fromRGB(20, 20, 24)
+		label.BackgroundTransparency = 0.25
+		label.TextColor3 = Color3.new(1, 1, 1)
+		label.Font = Enum.Font.GothamBold
+		label.TextSize = 15
+		label.Parent = gui
+		Instance.new("UICorner", label).CornerRadius = UDim.new(0, 6)
+	end
+	local label = gui.L
+	label.Text = on and "Style: Maybe" or "Style: Default"
+	label.Visible = true
+	local token = (label:GetAttribute("t") or 0) + 1
+	label:SetAttribute("t", token)
+	task.delay(1.5, function()
+		if label:GetAttribute("t") == token then
+			label.Visible = false
+		end
+	end)
+end
+
 UserInputService.InputBegan:Connect(function(input, processed)
 	if processed then
 		return
 	end
 	if input.UserInputType == Enum.UserInputType.MouseButton1 then
 		tryPunch()
+	elseif input.KeyCode == Enum.KeyCode.One then
+		toggleMaybeStyle()
+	elseif input.KeyCode == Enum.KeyCode.Q then
+		tryDash()
+	elseif input.KeyCode == Enum.KeyCode.X then
+		tryFeint()
+
 	elseif input.KeyCode == Enum.KeyCode.F then
 		setBlockInput(true)
 	elseif input.KeyCode == Enum.KeyCode.G then

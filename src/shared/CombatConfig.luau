@@ -12,9 +12,15 @@ Config.NormalWalkSpeed = 16
 -- the finisher, deals exactly 3 damage.
 Config.PunchDamage = 3
 Config.PunchFinisherDamage = 3
-Config.PunchCooldown = 0.42
-Config.PunchDuration = 0.46
-Config.PunchWindup = 0.14
+Config.PunchCooldown = 0.5
+Config.PunchDuration = 0.5
+Config.PunchWindup = 0.16
+-- Per combo step: 1 straight, 2 straight (other side), 3 hook, 4 roundhouse kick. Windup = seconds until the hit
+-- lands; Cooldown = seconds until the next combo step may start.
+Config.PunchWindups = {0.32, 0.32, 0.32, 0.32}
+Config.MaybePunchWindups = {0.2, 0.2, 0.2, 0.2}
+Config.MaybePunchCooldowns = {0.55, 0.55, 0.55, 0.9}
+Config.PunchCooldowns = {0.6, 0.6, 0.6, 0.9}
 Config.PunchFistForward = 1.6
 Config.PunchFistSide = 0.9
 Config.PunchHitboxRadius = 2.4
@@ -45,6 +51,17 @@ Config.BlockHitLimit = 4
 Config.BlockBreakDuration = 0.9        -- normal (no ribcage) guard-break stun/recovery
 Config.RibcageBreakLock = 1.0          -- brief lock after the ribcage shatters
 Config.RibcageCooldown = 12            -- per-player cooldown after the ribcage breaks
+
+-- Parry: raising the guard just before a hit lands negates it and throws the
+-- attacker off balance.
+Config.ParryWindow = 0.25            -- seconds after raising the guard that a hit counts as a parry
+Config.ParryStun = 0.9               -- how long the parried attacker is staggered
+
+-- Dash (Q) and feint (X).
+Config.DashCooldown = 1.0
+Config.DashSpeed = 62
+Config.DashDuration = 0.2
+Config.DashInvulnerability = 0.2
 
 -- Regeneration / combat tag
 Config.CombatTagDuration = 60
